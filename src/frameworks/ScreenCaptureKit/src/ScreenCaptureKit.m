@@ -81,6 +81,7 @@ SCStreamFrameInfo const SCStreamFrameInfoPresenterOverlayContentRect = @"Present
     NSArray *_filterIncludedApplications;
     NSArray *_filterExcludedApplications;
     BOOL _unsupportedFilter;
+    BOOL _cutWindowOut; /* see SCFilterForWindowSystem() */
 }
 @property (readwrite) CGRect contentRect;
 @property (readwrite) float pointPixelScale;
@@ -495,7 +496,8 @@ static SCShareableContent *SCBuildContent(BOOL excludeDesktopWindows, BOOL onScr
         return nil;
     _filterIncludedWindows = [included copy];
     self.includedWindows = included;
-    _unsupportedFilter = YES;
+    /* Not as documented: with one window or none this is the picture of the whole display. */
+    _unsupportedFilter = [included count] > 1;
     return self;
 }
 
@@ -541,6 +543,7 @@ static SCShareableContent *SCBuildContent(BOOL excludeDesktopWindows, BOOL onScr
     copy->_filterIncludedApplications = [_filterIncludedApplications copy];
     copy->_filterExcludedApplications = [_filterExcludedApplications copy];
     copy->_unsupportedFilter = _unsupportedFilter;
+    copy->_cutWindowOut = _cutWindowOut;
     copy->_includedApplications = [_includedApplications retain];
     copy->_includedDisplays = [_includedDisplays retain];
     copy->_includedWindows = [_includedWindows retain];
@@ -687,6 +690,51 @@ static BOOL SCPixelFormatIsSupported(OSType format)
     }
 }
 
+/* A rectangle of the screen, NULL where the window system does not let a program read it: a ScreenCast portal is then
+ * asked. CoreGraphics exports it without a declaration. */
+extern CGImageRef CGSCopyScreenImage(CGRect rect, bool showsCursor);
+
+static BOOL SCWindowSystemReadsScreen(void)
+{
+    CGRect bounds = CGDisplayBounds(CGMainDisplayID());
+    CGImageRef image = CGSCopyScreenImage(CGRectMake(bounds.origin.x, bounds.origin.y, 1, 1), false);
+
+    CGImageRelease(image);
+    return image != NULL;
+}
+
+/* Whether a window is shown, and its program lets others read it. */
+static BOOL SCWindowIsShownAndShared(CGWindowID windowID)
+{
+    const void *number = (const void *) (uintptr_t) windowID;
+    CFArrayRef numbers = CFArrayCreate(NULL, &number, 1, NULL);
+    NSArray *windows = [(NSArray *) CGWindowListCreateDescriptionFromArray(numbers) autorelease];
+    NSDictionary *window = [windows count] > 0 ? [windows objectAtIndex: 0] : nil;
+    NSNumber *sharing = [window objectForKey: (id) kCGWindowSharingState];
+
+    CFRelease(numbers);
+    return [[window objectForKey: (id) kCGWindowIsOnscreen] boolValue]
+        && (sharing == nil || [sharing intValue] != kCGWindowSharingNone);
+}
+
+/* The filter to capture with: the same one, or for a single window on Wayland one that cuts the window's rectangle out of
+ * the picture of its display.
+ *
+ * That is not what ScreenCaptureKit documents. The picture also shows what covers the window, and the window has to be
+ * where its program put it. But a ScreenCast portal lets only the user pick a window, never the program by its number, so
+ * the choice is between this picture and none. A window that is hidden, gone or not shared when the capture starts has no
+ * picture here either.
+ * Filters that leave something out never come here: their picture must not show it. */
+static SCContentFilter *SCFilterForWindowSystem(SCContentFilter *filter)
+{
+    if (filter->_targetWindow == nil || SCWindowSystemReadsScreen()
+            || !SCWindowIsShownAndShared(filter->_targetWindow.windowID))
+        return filter;
+    filter = [[filter copy] autorelease];
+    filter->_cutWindowOut = YES;
+    return filter;
+}
+
 static CGRect SCSourceRect(SCContentFilter *filter, SCStreamConfiguration *configuration, CGRect *displayBounds,
                            CGDirectDisplayID *displayID)
 {
@@ -720,7 +768,7 @@ static CGRect SCSourceRect(SCContentFilter *filter, SCStreamConfiguration *confi
             source.origin.y + configuration.sourceRect.origin.y,
             configuration.sourceRect.size.width, configuration.sourceRect.size.height);
     }
-    if (filter->_targetWindow == nil)
+    if (filter->_targetWindow == nil || filter->_cutWindowOut)
         source = CGRectIntersection(source, bounds);
     if (CGRectIsNull(source))
         source = CGRectZero;
@@ -1223,6 +1271,7 @@ static void SCDisplayStreamStopped(SCStream *stream, CGDisplayStreamRef displayS
     __block CGDisplayStreamRef displayStream;
     NSMutableDictionary *properties;
     dispatch_queue_t queue;
+    SCContentFilter *filter;
     CGError status;
     BOOL stopped;
 
@@ -1235,7 +1284,8 @@ static void SCDisplayStreamStopped(SCStream *stream, CGDisplayStreamRef displayS
         return SCMakeError(SCStreamErrorFailedToStart,
             @"The requested pixel format is not supported by this backend.");
 
-    source = SCSourceRect(_filter, _configuration, &bounds, &displayID);
+    filter = SCFilterForWindowSystem(_filter);
+    source = SCSourceRect(filter, _configuration, &bounds, &displayID);
     if (CGRectIsEmpty(CGDisplayBounds(displayID)))
         return SCMakeError(SCStreamErrorFailedToStart, @"The requested display is not available.");
     if (CGRectIsEmpty(bounds) || CGRectIsEmpty(source))
@@ -1245,22 +1295,22 @@ static void SCDisplayStreamStopped(SCStream *stream, CGDisplayStreamRef displayS
         return SCMakeError(SCStreamErrorInvalidParameter, @"The output size is empty.");
 
     properties = [NSMutableDictionary dictionary];
-    if (_filter->_targetWindow != nil) {
-        [properties setObject: [NSNumber numberWithUnsignedInt: _filter->_targetWindow.windowID]
+    if (filter->_targetWindow != nil && !filter->_cutWindowOut) {
+        [properties setObject: [NSNumber numberWithUnsignedInt: filter->_targetWindow.windowID]
                        forKey: (id) _kCGSDisplayStreamWindow];
     } else {
         /* An excepted window is shown when its application is left out, and left out otherwise: an
          * excluded window is an exception where no application is excluded. */
-        if ([_filter->_filterExcludedApplications count] > 0)
-            [properties setObject: [_filter->_filterExcludedApplications valueForKey: @"processID"]
+        if ([filter->_filterExcludedApplications count] > 0)
+            [properties setObject: [filter->_filterExcludedApplications valueForKey: @"processID"]
                            forKey: (id) _kCGSDisplayStreamExcludedProcesses];
-        if ([_filter->_filterExcludedWindows count] > 0)
-            [properties setObject: [_filter->_filterExcludedWindows valueForKey: @"windowID"]
+        if ([filter->_filterExcludedWindows count] > 0)
+            [properties setObject: [filter->_filterExcludedWindows valueForKey: @"windowID"]
                            forKey: (id) _kCGSDisplayStreamExceptedWindows];
     }
-    if (_filter->_targetWindow == nil || !CGRectIsEmpty(_configuration.sourceRect)) {
+    if (filter->_targetWindow == nil || filter->_cutWindowOut || !CGRectIsEmpty(_configuration.sourceRect)) {
         CFDictionaryRef dictionary = CGRectCreateDictionaryRepresentation(
-            _filter->_targetWindow != nil ? _configuration.sourceRect : source);
+            filter->_targetWindow != nil && !filter->_cutWindowOut ? _configuration.sourceRect : source);
         [properties setObject: (id) dictionary forKey: (id) kCGDisplayStreamSourceRect];
         CFRelease(dictionary);
     }
@@ -1284,7 +1334,6 @@ static void SCDisplayStreamStopped(SCStream *stream, CGDisplayStreamRef displayS
     /* The handler holds the stream until the display stream reports Stopped,
      * so a stream must be stopped before it is released. It keeps the filter and the configuration of this
      * start, because an update can replace them while it makes a frame. */
-    SCContentFilter *filter = _filter;
     SCStreamConfiguration *configuration = _configuration;
     displayStream = CGDisplayStreamCreateWithDispatchQueue(displayID,
         (size_t) outputSize.width, (size_t) outputSize.height, _configuration.pixelFormat,
@@ -1311,7 +1360,7 @@ static void SCDisplayStreamStopped(SCStream *stream, CGDisplayStreamRef displayS
         _startingStream = displayStream;
         __atomic_store_n(&_displayStream, displayStream, __ATOMIC_RELEASE);
         __atomic_store_n(&_capturing, YES, __ATOMIC_RELEASE);
-        SCSetStreamedWindow(self, _filter->_targetWindow);
+        SCSetStreamedWindow(self, filter->_targetWindow);
     }
     status = CGDisplayStreamStart(displayStream);
     @synchronized (self) {

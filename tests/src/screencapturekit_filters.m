@@ -7,7 +7,10 @@
 // appears, is drawn again or is resized while it runs. A hidden window has no picture, and its stream goes on when it is
 // shown again. A window that is not shared is in no picture.
 //
-// With the argument "refused": the window system cannot do that, so the filters are errors and there is no picture.
+// With the argument "refused": the window system cannot leave windows out, so the filters that do are errors and there is
+// no picture. With two colours, as tests/coregraphics-portal-displays/run.py of Cocotron gives them, a stand-in for the
+// ScreenCast portal shows each display in its colour, the main one in the first, with a black quarter. These filters are
+// still errors. The single window is then the part of that picture where the window is, unless it is hidden or not shared.
 // The variable SHOTS names a directory for the pictures.
 #import <Cocoa/Cocoa.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
@@ -204,6 +207,17 @@ static size_t count(NSData *data, uint32_t colour)
 	return result;
 }
 
+// The part of a picture of a display where a window is. Both frames are in points, from the top left corner of the desktop.
+static NSData *cut(NSData *picture, CGRect display, CGRect window)
+{
+	size_t stride = display.size.width * scale * 4, width = window.size.width * scale * 4;
+	size_t left = (window.origin.x - display.origin.x) * scale * 4, top = (window.origin.y - display.origin.y) * scale;
+	NSMutableData *part = [NSMutableData data];
+	for (size_t row = 0; row < window.size.height * scale && (top + row + 1) * stride <= picture.length; row++)
+		[part appendBytes:(const char *)picture.bytes + (top + row) * stride + left length:width];
+	return part;
+}
+
 static NSError *lastError;
 
 static NSData *shot(SCContentFilter *filter, SCStreamConfiguration *config, NSString *name)
@@ -296,6 +310,7 @@ int main(int argc, char **argv)
 	@autoreleasepool {
 		if (argc == 3 && strcmp(argv[1], "--child") == 0)
 			return child(argv[2]);
+		BOOL portal = argc == 3;
 		[NSApplication sharedApplication];
 		setvbuf(stdout, NULL, _IONBF, 0);
 		scale = [NSScreen mainScreen].backingScaleFactor;
@@ -312,7 +327,7 @@ int main(int argc, char **argv)
 		SCStreamConfiguration *part = configuration(frame.size);
 		part.sourceRect = frame;
 		NSData *reference = shot(all, part, @"uncovered on the screen");
-		CHECK(argc == 2 || (count(reference, 0x00ff00) > 50000 * points && count(reference, 0x0000ff) > 50000 * points &&
+		CHECK(argc > 1 || (count(reference, 0x00ff00) > 50000 * points && count(reference, 0x0000ff) > 50000 * points &&
 			count(reference, 0xfefefe) > 500 * points));
 
 		struct process cover = start("cover");
@@ -329,14 +344,34 @@ int main(int argc, char **argv)
 			exceptingWindows:@[]] autorelease], whole, @"one application");
 		checkRefused([[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[ textWindow, coverWindow ]] autorelease],
 			whole, @"two windows");
-		checkRefused([[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[ textWindow ]] autorelease], whole,
-			@"one window of the display");
-		checkRefused([[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[]] autorelease], whole, @"no window");
-		if (argc == 2) {
-			checkRefused(single, small, @"single window");
+		// One window of a display, or none, is the whole display.
+		SCContentFilter *oneWindow = [[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[ textWindow ]] autorelease];
+		SCContentFilter *emptyList = [[[SCContentFilter alloc] initWithDisplay:display includingWindows:@[]] autorelease];
+		if (argc > 1) {
 			checkRefused(noWindow, whole, @"without a window");
 			checkRefused(noApplication, whole, @"without an application");
+			if (portal) {
+				uint32_t colour = (uint32_t)strtoul(argv[1], NULL, 16);
+				NSData *data = shot(all, whole, @"whole display");
+				// Its upper left quarter is black, the rest has the colour.
+				CHECK(count(data, colour) == data.length / 16 * 3 && count(data, 0) == data.length / 16);
+				CHECK([shot(oneWindow, whole, @"one window of the display") isEqualToData:data]);
+				CHECK([shot(emptyList, whole, @"no window") isEqualToData:data]);
+				NSData *expected = cut(data, display.frame, frame);
+				CHECK(count(expected, colour) > 0 && count(expected, 0) > 0);
+				CHECK([shot(single, small, @"single window") isEqualToData:expected]);
+				tell(text, 'h');
+				checkRefused(single, small, @"hidden");
+				tell(text, 's');
+				CHECK(shot(single, small, @"shown again") != nil);
+				tell(text, 'n');
+				checkRefused(single, small, @"window that is not shared");
+			}
 		} else {
+			NSData *everything = shot(all, whole, @"whole display");
+			CHECK(count(everything, 0xff0000) > 0 && count(everything, 0x00ff00) > 0);
+			CHECK([shot(oneWindow, whole, @"one window of the display") isEqualToData:everything]);
+			CHECK([shot(emptyList, whole, @"no window") isEqualToData:everything]);
 			NSData *covered = shot(all, part, @"covered on the screen");
 			CHECK(count(covered, 0xff0000) > 0 && ![covered isEqualToData:reference]);
 			// A process that does not run cannot draw its window, and the screen does not say whose pixels it shows there. The
